@@ -15,16 +15,20 @@ usage() {
   --nyanpass-urls URLS         多个 Nyanpass 服务地址，逗号/空格分隔
   --nyanpass-name NAME         Nyanpass 服务名，可重复传入
   --nyanpass-names NAMES       多个 Nyanpass 服务名，逗号/空格分隔
+  --nyanpass-role ROLE         Nyanpass 角色，可重复传入（inbound/outbound）
+  --nyanpass-roles ROLES       多个 Nyanpass 角色，逗号/空格分隔
   --help                       显示帮助
 
 也支持环境变量:
   NYANPASS_UUID / NYANPASS_UUIDS
   NYANPASS_URL / NYANPASS_URLS
   NYANPASS_NAME / NYANPASS_NAMES
+  NYANPASS_ROLE / NYANPASS_ROLES
 
 示例:
   NYANPASS_UUIDS='uuid1,uuid2,uuid3' \
   NYANPASS_NAMES='nyanpass-1,nyanpass-2,nyanpass-3' \
+  NYANPASS_ROLES='outbound,inbound,inbound' \
   bash query.sh
 EOF
 }
@@ -35,14 +39,18 @@ NYANPASS_URL_DEFAULT="https://ny.as9929.uk"
 NYANPASS_UUID_INPUTS=()
 NYANPASS_URL_INPUTS=()
 NYANPASS_NAME_INPUTS=()
+NYANPASS_ROLE_INPUTS=()
 NYANPASS_UUID_LIST=()
 NYANPASS_URL_LIST=()
 NYANPASS_NAME_LIST=()
+NYANPASS_ROLE_LIST=()
 NYANPASS_SERVICE_NAMES=()
 NYANPASS_SERVICE_URLS=()
+NYANPASS_SERVICE_ROLES=()
 NYANPASS_UUID_CLI_SET="false"
 NYANPASS_URL_CLI_SET="false"
 NYANPASS_NAME_CLI_SET="false"
+NYANPASS_ROLE_CLI_SET="false"
 
 require_value() {
   local option="$1"
@@ -72,6 +80,7 @@ load_env_nyanpass_inputs() {
   local uuid_source="${NYANPASS_UUIDS:-${NYANPASS_UUID:-$NYANPASS_UUID_DEFAULT}}"
   local url_source="${NYANPASS_URLS:-${NYANPASS_URL:-$NYANPASS_URL_DEFAULT}}"
   local name_source="${NYANPASS_NAMES:-${NYANPASS_NAME:-}}"
+  local role_source="${NYANPASS_ROLES:-${NYANPASS_ROLE:-}}"
 
   if [ -n "$uuid_source" ]; then
     NYANPASS_UUID_INPUTS+=("$uuid_source")
@@ -81,6 +90,9 @@ load_env_nyanpass_inputs() {
   fi
   if [ -n "$name_source" ]; then
     NYANPASS_NAME_INPUTS+=("$name_source")
+  fi
+  if [ -n "$role_source" ]; then
+    NYANPASS_ROLE_INPUTS+=("$role_source")
   fi
 }
 
@@ -93,11 +105,37 @@ validate_service_name() {
   fi
 }
 
+verify_nyanpass_service() {
+  local service_name="$1"
+  local service_role="$2"
+  local service_unit="${service_name}.service"
+  local attempt
+  local consecutive_active=0
+
+  for attempt in 1 2 3 4 5; do
+    sleep 1
+    if systemctl is-active --quiet "$service_unit"; then
+      consecutive_active=$((consecutive_active + 1))
+      if [ "$consecutive_active" -ge 2 ]; then
+        return 0
+      fi
+    else
+      consecutive_active=0
+    fi
+  done
+
+  echo "Nyanpass 服务启动失败: ${service_unit} (${service_role})"
+  systemctl status "$service_unit" --no-pager || true
+  journalctl -u "$service_unit" -n 20 --no-pager || true
+  return 1
+}
+
 build_nyanpass_install_plan() {
   local count="${#NYANPASS_UUID_LIST[@]}"
   local url_count="${#NYANPASS_URL_LIST[@]}"
   local name_count="${#NYANPASS_NAME_LIST[@]}"
-  local i service_name service_url existing_name
+  local role_count="${#NYANPASS_ROLE_LIST[@]}"
+  local i service_name service_url service_role existing_name
 
   if [ "$url_count" -eq 0 ]; then
     NYANPASS_URL_LIST=("$NYANPASS_URL_DEFAULT")
@@ -116,6 +154,12 @@ build_nyanpass_install_plan() {
     exit 1
   fi
 
+  if [ "$role_count" -ne 0 ] && [ "$role_count" -ne "$count" ]; then
+    echo "NYANPASS_ROLES 数量必须与 NYANPASS_UUIDS 数量一致。"
+    echo "当前 UUID 数量: ${count}, 角色数量: ${role_count}"
+    exit 1
+  fi
+
   for i in "${!NYANPASS_UUID_LIST[@]}"; do
     if [ "$name_count" -eq 0 ]; then
       service_name="nyanpass-$((i + 1))"
@@ -128,6 +172,21 @@ build_nyanpass_install_plan() {
       service_url="${NYANPASS_URL_LIST[$i]}"
     fi
 
+    if [ "$role_count" -eq 0 ]; then
+      service_role="inbound"
+    else
+      service_role="${NYANPASS_ROLE_LIST[$i]}"
+    fi
+
+    case "$service_role" in
+      inbound|outbound)
+        ;;
+      *)
+        echo "Nyanpass 角色只能是 inbound 或 outbound: ${service_role}"
+        exit 1
+        ;;
+    esac
+
     validate_service_name "$service_name"
 
     for existing_name in "${NYANPASS_SERVICE_NAMES[@]}"; do
@@ -139,6 +198,7 @@ build_nyanpass_install_plan() {
 
     NYANPASS_SERVICE_NAMES+=("$service_name")
     NYANPASS_SERVICE_URLS+=("$service_url")
+    NYANPASS_SERVICE_ROLES+=("$service_role")
   done
 }
 
@@ -173,6 +233,15 @@ while [ $# -gt 0 ]; do
       NYANPASS_NAME_INPUTS+=("$2")
       shift 2
       ;;
+    --nyanpass-role|--nyanpass-roles)
+      require_value "$1" "${2:-}"
+      if [ "$NYANPASS_ROLE_CLI_SET" = "false" ]; then
+        NYANPASS_ROLE_INPUTS=()
+        NYANPASS_ROLE_CLI_SET="true"
+      fi
+      NYANPASS_ROLE_INPUTS+=("$2")
+      shift 2
+      ;;
     --help|-h)
       usage
       exit 0
@@ -198,6 +267,10 @@ for raw_input in "${NYANPASS_NAME_INPUTS[@]}"; do
   append_values NYANPASS_NAME_LIST "$raw_input"
 done
 
+for raw_input in "${NYANPASS_ROLE_INPUTS[@]}"; do
+  append_values NYANPASS_ROLE_LIST "$raw_input"
+done
+
 if [ "${#NYANPASS_UUID_LIST[@]}" -eq 0 ]; then
   read -r -p "请输入 Nyanpass UUID（多个用逗号或空格分隔）: " NYANPASS_UUID_INPUT
   append_values NYANPASS_UUID_LIST "$NYANPASS_UUID_INPUT"
@@ -219,8 +292,14 @@ bash <(curl -Ls https://static.37ccys.uk/rule/sys.sh)
 
 echo "[3/3] 安装 Nyanpass 节点客户端 (${#NYANPASS_UUID_LIST[@]} 个)..."
 for i in "${!NYANPASS_UUID_LIST[@]}"; do
-  echo "  - ${NYANPASS_SERVICE_NAMES[$i]} -> ${NYANPASS_SERVICE_URLS[$i]}"
-  S="${NYANPASS_SERVICE_NAMES[$i]}" bash <(curl -fLSs https://dl.nyafw.com/download/nyanpass-install.sh) rel_nodeclient "-t ${NYANPASS_UUID_LIST[$i]} -u ${NYANPASS_SERVICE_URLS[$i]}"
+  client_args="-t ${NYANPASS_UUID_LIST[$i]} -u ${NYANPASS_SERVICE_URLS[$i]}"
+  if [ "${NYANPASS_SERVICE_ROLES[$i]}" = "outbound" ]; then
+    client_args="-o ${client_args}"
+  fi
+
+  echo "  - ${NYANPASS_SERVICE_NAMES[$i]} (${NYANPASS_SERVICE_ROLES[$i]}) -> ${NYANPASS_SERVICE_URLS[$i]}"
+  S="${NYANPASS_SERVICE_NAMES[$i]}" bash <(curl -fLSs https://dl.nyafw.com/download/nyanpass-install.sh) rel_nodeclient "$client_args"
+  verify_nyanpass_service "${NYANPASS_SERVICE_NAMES[$i]}" "${NYANPASS_SERVICE_ROLES[$i]}"
 done
 
 echo
@@ -229,5 +308,5 @@ echo "Nyanpass 安装完成"
 echo "=========================================="
 echo "Nyanpass 客户端:"
 for i in "${!NYANPASS_UUID_LIST[@]}"; do
-  echo "  - ${NYANPASS_SERVICE_NAMES[$i]}: ${NYANPASS_SERVICE_URLS[$i]}"
+  echo "  - ${NYANPASS_SERVICE_NAMES[$i]} (${NYANPASS_SERVICE_ROLES[$i]}): ${NYANPASS_SERVICE_URLS[$i]}"
 done
